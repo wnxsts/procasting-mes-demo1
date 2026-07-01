@@ -1,0 +1,594 @@
+// Caspiy-MES — full production schema (Wave 0)
+// Prisma 7 + @prisma/adapter-pg (PrismaPg). No url/datasourceUrl in client.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Prisma 7: connection URLs live in prisma.config.ts (migrate) and the
+  // PrismaPg adapter (client). No url/directUrl/datasourceUrl here.
+}
+
+// ============================ ENUMS ============================
+
+enum OrderStatus {
+  NEW
+  IN_WORK
+  PRODUCTION
+  QC
+  READY
+  PARTIALLY_SHIPPED
+  SHIPPED
+  ON_HOLD
+  CANCELLED
+}
+
+enum ItemStatus {
+  NEW
+  IN_WORK
+  PRODUCTION
+  QC
+  REWORK
+  READY
+  PARTIALLY_SHIPPED
+  SHIPPED
+  SCRAPPED
+  CANCELLED
+}
+
+enum TaskStatus {
+  PENDING
+  RESERVED
+  IN_PROGRESS
+  QC_HOLD
+  QC_PASSED
+  DONE
+  REWORK
+  CANCELLED
+}
+
+enum WorkCenterKind {
+  BLANKING
+  MACHINING
+  WELDING
+  PAINTING
+}
+
+enum MachineKind {
+  CNC
+  LATHE
+  MILLING
+  LASER
+  OTHER
+}
+
+enum MachineStatus {
+  RUNNING
+  IDLE
+  MAINTENANCE
+  BREAKDOWN
+}
+
+enum QcResult {
+  PASS
+  FAIL_REWORK
+  FAIL_SCRAP
+  CONDITIONAL
+}
+
+enum DefectType {
+  DIMENSIONAL
+  WELD
+  SURFACE
+  MATERIAL
+  ASSEMBLY
+  DOCUMENTATION
+  OTHER
+}
+
+enum CounterpartyKind {
+  TOO
+  IP
+  INDIVIDUAL
+}
+
+enum StockMoveKind {
+  RECEIPT
+  ISSUE
+  RESERVE
+  RELEASE
+  ADJUST
+}
+
+enum DowntimeReason {
+  PLANNED
+  SETUP
+  BREAKDOWN
+  NO_MATERIAL
+  NO_OPERATOR
+  OTHER
+}
+
+enum PassportStatus {
+  ACTIVE
+  REWORK
+  SCRAPPED
+}
+
+enum UserRole {
+  DIRECTOR
+  MANAGER
+  TECHNOLOGIST
+  OPERATOR
+  QC
+  WAREHOUSE
+  ADMIN
+}
+
+// ============================ MODULE 1: USERS / ORG ============================
+
+model User {
+  id           String    @id @default(cuid())
+  email        String    @unique
+  passwordHash String
+  fullName     String
+  role         UserRole
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  managedOrders     Order[]            @relation("OrderManager")
+  orderStatusLogs   OrderStatusLog[]
+  assignedTasks     ProductionTask[]   @relation("TaskAssignee")
+  inspections       QcInspection[]     @relation("Inspector")
+  inspectionOverrides QcInspection[]   @relation("InspectionOverride")
+  uploadedMedia     PassportMedia[]
+  stockMoves        StockMove[]
+  shipments         Shipment[]
+  auditLogs         AuditLog[]
+}
+
+model Counterparty {
+  id            String           @id @default(cuid())
+  kind          CounterpartyKind
+  name          String
+  bin           String?
+  address       String?
+  phone         String?
+  email         String?
+  contactPerson String?
+  note          String?
+  isActive      Boolean          @default(true)
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  orders    Order[]
+  shipments Shipment[]
+}
+
+// ============================ MODULE 2: CATALOG / STANDARDS ============================
+
+model ProductCatalog {
+  id          String   @id @default(cuid())
+  code        String   @unique
+  name        String
+  unit        String   @default("шт")
+  drawingNo   String?
+  defaultSpec Json?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  items     OrderItem[]
+  standards OperationStandard[]
+  bomLines  BomLine[]
+}
+
+// Bill of Materials: one line = "1 unit of this product consumes qtyPerUnit of
+// this stock item". Drives auto-reservation on order start (Module 6 hook).
+model BomLine {
+  id          String         @id @default(cuid())
+  productId   String
+  product     ProductCatalog @relation(fields: [productId], references: [id])
+  stockItemId String
+  stockItem   StockItem      @relation(fields: [stockItemId], references: [id])
+  qtyPerUnit  Decimal
+  note        String?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  @@unique([productId, stockItemId])
+  @@index([productId])
+  @@index([stockItemId])
+}
+
+model OperationStandard {
+  id             String         @id @default(cuid())
+  productId      String
+  product        ProductCatalog @relation(fields: [productId], references: [id])
+  workCenterKind WorkCenterKind
+  normMinutes    Int
+  note           String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  @@unique([productId, workCenterKind])
+}
+
+// ============================ MODULE 3: ORDERS ============================
+
+model Order {
+  id             String      @id @default(cuid())
+  number         String      @unique
+  counterpartyId String
+  counterparty   Counterparty @relation(fields: [counterpartyId], references: [id])
+  managerId      String
+  manager        User        @relation("OrderManager", fields: [managerId], references: [id])
+  status         OrderStatus @default(NEW)
+  currency       String      @default("KZT")
+  vatRate        Decimal     @default(12)
+  deadline       DateTime
+  note           String?
+  createdById    String
+  cancelledAt    DateTime?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  items        OrderItem[]
+  statusLogs   OrderStatusLog[]
+  shipments    Shipment[]
+  reservations StockReservation[]
+  stockMoves   StockMove[]
+
+  @@index([status])
+  @@index([deadline])
+  @@index([counterpartyId])
+}
+
+model OrderItem {
+  id         String     @id @default(cuid())
+  orderId    String
+  order      Order      @relation(fields: [orderId], references: [id])
+  productId  String
+  product    ProductCatalog @relation(fields: [productId], references: [id])
+  qty        Int
+  unitPrice  Decimal    @default(0)
+  amount     Decimal    @default(0)
+  drawingNo  String?
+  spec       Json?
+  status     ItemStatus @default(NEW)
+  shippedQty Int        @default(0)
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  tasks         ProductionTask[]
+  passports     ProductPassport[]
+  shipmentItems ShipmentItem[]
+
+  @@index([orderId])
+  @@index([status])
+}
+
+model OrderStatusLog {
+  id          String       @id @default(cuid())
+  orderId     String
+  order       Order        @relation(fields: [orderId], references: [id])
+  fromStatus  OrderStatus?
+  toStatus    OrderStatus
+  changedById String
+  changedBy   User         @relation(fields: [changedById], references: [id])
+  reason      String?
+  createdAt   DateTime     @default(now())
+
+  @@index([orderId, createdAt])
+}
+
+// ============================ MODULE 4: WORK CENTERS / MACHINES ============================
+
+model WorkCenter {
+  id                       String         @id @default(cuid())
+  kind                     WorkCenterKind
+  name                     String
+  nominalCapacityMinPerDay Int            @default(480)
+  createdAt                DateTime       @default(now())
+  updatedAt                DateTime       @updatedAt
+
+  tasks       ProductionTask[]
+  machines    Machine[]
+  checkpoints QcCheckpoint[]
+}
+
+model Machine {
+  id                       String        @id @default(cuid())
+  name                     String
+  inventoryNo              String        @unique
+  serialNo                 String?
+  kind                     MachineKind
+  status                   MachineStatus @default(IDLE)
+  workCenterId             String
+  workCenter               WorkCenter    @relation(fields: [workCenterId], references: [id])
+  lastMaintenanceAt        DateTime?
+  runningHours             Decimal       @default(0)
+  maintenanceIntervalHours Int?
+  createdAt                DateTime      @default(now())
+  updatedAt                DateTime      @updatedAt
+
+  tasks            ProductionTask[]
+  downtimes        MachineDowntime[]
+  maintenancePlans MaintenancePlan[]
+}
+
+model MachineDowntime {
+  id        String         @id @default(cuid())
+  machineId String
+  machine   Machine        @relation(fields: [machineId], references: [id])
+  reason    DowntimeReason
+  startedAt DateTime
+  endedAt   DateTime?
+  note      String?
+
+  @@index([machineId, startedAt])
+}
+
+model MaintenancePlan {
+  id          String   @id @default(cuid())
+  machineId   String
+  machine     Machine  @relation(fields: [machineId], references: [id])
+  scheduledAt DateTime
+  doneAt      DateTime?
+  note        String?
+}
+
+// ============================ MODULE 5: PRODUCTION TASKS ============================
+
+model ProductionTask {
+  id               String     @id @default(cuid())
+  orderItemId      String
+  orderItem        OrderItem  @relation(fields: [orderItemId], references: [id])
+  workCenterId     String
+  workCenter       WorkCenter @relation(fields: [workCenterId], references: [id])
+  seq              Int
+  machineId        String?
+  machine          Machine?   @relation(fields: [machineId], references: [id])
+  assigneeId       String?
+  assignee         User?      @relation("TaskAssignee", fields: [assigneeId], references: [id])
+  brigade          String?
+  status           TaskStatus @default(PENDING)
+  normMinutes      Int        @default(0)
+  noNorm           Boolean    @default(false)
+  startedAt        DateTime?
+  finishedAt       DateTime?
+  actualMinutes    Int?
+  deviationMinutes Int?
+  requiresQc       Boolean    @default(false)
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  inspections QcInspection[]
+
+  @@index([orderItemId, seq])
+  @@index([status])
+  @@index([machineId])
+  @@index([assigneeId])
+}
+
+// ============================ MODULE 6: QUALITY CONTROL ============================
+
+model QcCheckpoint {
+  id                String     @id @default(cuid())
+  workCenterId      String
+  workCenter        WorkCenter @relation(fields: [workCenterId], references: [id])
+  name              String
+  isMandatory       Boolean    @default(true)
+  checklistTemplate Json
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+
+  inspections QcInspection[]
+}
+
+model QcInspection {
+  id             String         @id @default(cuid())
+  taskId         String
+  task           ProductionTask @relation(fields: [taskId], references: [id])
+  checkpointId   String
+  checkpoint     QcCheckpoint   @relation(fields: [checkpointId], references: [id])
+  inspectorId    String
+  inspector      User           @relation("Inspector", fields: [inspectorId], references: [id])
+  result         QcResult?
+  measurements   Json?
+  passedAt       DateTime?
+  overrideById   String?
+  overrideBy     User?          @relation("InspectionOverride", fields: [overrideById], references: [id])
+  overrideReason String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  defects Defect[]
+  media   PassportMedia[]
+
+  @@index([taskId])
+  @@index([result])
+}
+
+model Defect {
+  id           String       @id @default(cuid())
+  inspectionId String
+  inspection   QcInspection @relation(fields: [inspectionId], references: [id])
+  type         DefectType
+  description  String
+  severity     String?
+  resolvedAt   DateTime?
+  createdAt    DateTime     @default(now())
+
+  @@index([type])
+  @@index([createdAt])
+}
+
+// ============================ MODULE 7: PASSPORTS / TRACEABILITY ============================
+
+model ProductPassport {
+  id             String         @id @default(cuid())
+  uid            String         @unique
+  orderItemId    String
+  orderItem      OrderItem      @relation(fields: [orderItemId], references: [id])
+  status         PassportStatus @default(ACTIVE)
+  materialGrade  String?
+  materialHeatNo String?
+  stockBatchId   String?
+  stockBatch     StockBatch?    @relation(fields: [stockBatchId], references: [id])
+  manufacturedAt DateTime?
+  conclusion     Json?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  events PassportEvent[]
+  media  PassportMedia[]
+
+  @@index([uid])
+  @@index([orderItemId])
+}
+
+model PassportEvent {
+  id           String          @id @default(cuid())
+  passportId   String
+  passport     ProductPassport @relation(fields: [passportId], references: [id])
+  taskId       String?
+  eventType    String
+  workCenter   String?
+  operatorName String?
+  machineInvNo String?
+  params       Json?
+  occurredAt   DateTime        @default(now())
+
+  @@index([passportId, occurredAt])
+}
+
+model PassportMedia {
+  id           String           @id @default(cuid())
+  passportId   String?
+  passport     ProductPassport? @relation(fields: [passportId], references: [id])
+  inspectionId String?
+  inspection   QcInspection?    @relation(fields: [inspectionId], references: [id])
+  kind         String
+  url          String
+  caption      String?
+  uploadedById String
+  uploadedBy   User             @relation(fields: [uploadedById], references: [id])
+  createdAt    DateTime         @default(now())
+}
+
+// ============================ MODULE 8: WAREHOUSE / STOCK / SHIPMENTS ============================
+
+model StockItem {
+  id        String   @id @default(cuid())
+  code      String   @unique
+  name      String
+  unit      String   @default("кг")
+  minQty    Decimal  @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  batches  StockBatch[]
+  bomLines BomLine[]
+}
+
+model StockBatch {
+  id           String    @id @default(cuid())
+  stockItemId  String
+  stockItem    StockItem @relation(fields: [stockItemId], references: [id])
+  batchNo      String
+  certNo       String?
+  certMediaId  String?
+  qtyReceived  Decimal
+  qtyIssued    Decimal   @default(0)
+  receivedAt   DateTime
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  moves        StockMove[]
+  reservations StockReservation[]
+  passports    ProductPassport[]
+
+  @@index([stockItemId, receivedAt])
+}
+
+model StockReservation {
+  id         String     @id @default(cuid())
+  batchId    String
+  batch      StockBatch @relation(fields: [batchId], references: [id])
+  orderId    String
+  order      Order      @relation(fields: [orderId], references: [id])
+  qty        Decimal
+  releasedAt DateTime?
+  createdAt  DateTime   @default(now())
+
+  @@index([batchId])
+  @@index([orderId])
+}
+
+model StockMove {
+  id          String        @id @default(cuid())
+  batchId     String
+  batch       StockBatch    @relation(fields: [batchId], references: [id])
+  kind        StockMoveKind
+  qty         Decimal
+  orderId     String?
+  order       Order?        @relation(fields: [orderId], references: [id])
+  taskId      String?
+  createdById String
+  createdBy   User          @relation(fields: [createdById], references: [id])
+  createdAt   DateTime      @default(now())
+
+  @@index([batchId])
+  @@index([orderId])
+}
+
+model Shipment {
+  id             String       @id @default(cuid())
+  number         String       @unique
+  orderId        String
+  order          Order        @relation(fields: [orderId], references: [id])
+  counterpartyId String
+  counterparty   Counterparty @relation(fields: [counterpartyId], references: [id])
+  carrier        String?
+  shippedAt      DateTime
+  createdById    String
+  createdBy      User         @relation(fields: [createdById], references: [id])
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  items ShipmentItem[]
+
+  @@index([orderId])
+  @@index([counterpartyId, shippedAt])
+}
+
+model ShipmentItem {
+  id          String    @id @default(cuid())
+  shipmentId  String
+  shipment    Shipment  @relation(fields: [shipmentId], references: [id])
+  orderItemId String
+  orderItem   OrderItem @relation(fields: [orderItemId], references: [id])
+  qty         Int
+
+  @@index([shipmentId])
+}
+
+// ============================ AUDIT ============================
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String
+  actor     User     @relation(fields: [actorId], references: [id])
+  action    String
+  entity    String
+  entityId  String
+  diff      Json?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+}
